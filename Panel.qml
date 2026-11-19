@@ -205,6 +205,8 @@ Panel {
   }
 
   onOpenedChanged: {
+    addField.stop()
+    vaultField.stop()
     if (opened) {
       justDone = []
       settingsOpen = false
@@ -374,6 +376,86 @@ Panel {
     }
   }
 
+  // A text field that only exists while it's being typed in. Until the user
+  // clicks it (or presses a key that asks for it) this is a plain-text stub;
+  // the real TextField is created then and destroyed again on Enter-and-done,
+  // Escape, focus loss or the panel closing. Qt's editable text inputs read
+  // the clipboard as soon as it changes (to work out canPaste), so an
+  // always-present field would let any clipboard offer stream data into the
+  // shared shell without the user ever choosing to paste. Keeping no editor
+  // around while nobody is typing closes that off.
+  component LazyField: Item {
+    id: lf
+    property string placeholderText: ""
+    property string initialText: ""
+    property bool editing: false
+    property bool panelOpen: false
+    property color foreground
+    property color accent
+    property string fontFamily
+    readonly property bool editorFocused: editor.item !== null && editor.item.activeFocus
+    signal accepted(string text)
+    signal cancelled()
+
+    function edit() { lf.editing = true; if (editor.item) editor.item.forceActiveFocus() }
+    function stop() { lf.editing = false }
+    function clear() { if (editor.item) editor.item.text = "" }
+
+    implicitHeight: editor.item ? editor.item.implicitHeight : stub.implicitHeight
+
+    BorderSurface {
+      id: stub
+      visible: !editor.item
+      width: lf.width
+      implicitHeight: stubText.implicitHeight + 2 * Style.spacing.inputPaddingY
+        + Border.top(borderSpec) + Border.bottom(borderSpec)
+      color: Style.controlFill(false, stubMouse.containsMouse, lf.foreground, lf.accent)
+      borderSpec: Border.controlSpec(stubMouse.containsMouse ? "hover-cursor" : "normal", lf.foreground, lf.accent)
+      radius: Style.cornerRadius
+
+      Text {
+        id: stubText
+        textFormat: Text.PlainText
+        anchors.verticalCenter: parent.verticalCenter
+        x: Style.spacing.controlPaddingX + Border.left(stub.borderSpec)
+        width: parent.width - 2 * x
+        elide: Text.ElideMiddle
+        text: lf.initialText !== "" ? lf.initialText : lf.placeholderText
+        color: lf.initialText !== "" ? lf.foreground : Qt.darker(lf.foreground, 1.6)
+        font.family: lf.fontFamily
+        font.pixelSize: Style.font.body
+      }
+
+      MouseArea {
+        id: stubMouse
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.IBeamCursor
+        onClicked: lf.edit()
+      }
+    }
+
+    Loader {
+      id: editor
+      width: lf.width
+      active: lf.editing && lf.panelOpen
+      sourceComponent: TextField {
+        foreground: lf.foreground
+        accent: lf.accent
+        font.family: lf.fontFamily
+        font.pixelSize: Style.font.body
+        placeholderText: lf.placeholderText
+        Component.onCompleted: {
+          text = lf.initialText
+          forceActiveFocus()
+        }
+        onAccepted: lf.accepted(text)
+        Keys.onEscapePressed: lf.cancelled()
+        onActiveFocusChanged: if (!activeFocus) lf.editing = false
+      }
+    }
+  }
+
   KeyboardPanel {
     id: panel
     anchorItem: button
@@ -387,11 +469,11 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: addField.activeFocus
+      blocked: addField.editorFocused || vaultField.editorFocused
       onCloseRequested: root.close()
       onTabRequested: function (direction) { root.switchPanel(direction) }
       onTextKey: function (t) {
-        if (t === "a" || t === "A") { if (root.vaultActive) addField.forceActiveFocus() }
+        if (t === "a" || t === "A") { if (root.viewReady) addField.edit() }
         else if (t === "r" || t === "R") { root.refreshViews(); root.refresh() }
       }
 
@@ -502,34 +584,33 @@ Panel {
               textFormat: Text.PlainText
               width: parent.width
               text: !root.vaultUnconfigured
-                ? "Vault — Enter to change it."
+                ? "Vault — click it to change it."
                 : (root.vaultPath === ""
                    ? "Where's your vault?"
-                   : "Found Obsidian's vault. Enter to use it.")
+                   : "Found Obsidian's vault. Click it, then Enter to use it.")
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               wrapMode: Text.WordWrap
             }
 
-            TextField {
+            LazyField {
               id: vaultField
               width: parent.width
+              panelOpen: root.opened
               foreground: root.foreground
               accent: root.accent
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.body
+              fontFamily: root.fontFamily
               placeholderText: "Path to your vault, e.g. ~/Documents/Notes"
-              onAccepted: root.chooseVault(text)
-              Component.onCompleted: text = root.displayVault
-              Connections {
-                target: root
-                function onDisplayVaultChanged() {
-                  if (!vaultField.activeFocus) vaultField.text = root.displayVault
-                }
-                function onOpenedChanged() {
-                  if (root.opened) vaultField.text = root.displayVault
-                }
+              initialText: root.displayVault
+              onAccepted: function (text) {
+                root.chooseVault(text)
+                vaultField.stop()
+                keyCatcher.forceActiveFocus()
+              }
+              onCancelled: {
+                vaultField.stop()
+                keyCatcher.forceActiveFocus()
               }
             }
 
@@ -719,21 +800,21 @@ Panel {
             visible: root.viewReady
           }
 
-          TextField {
+          LazyField {
             id: addField
             visible: root.viewReady
             width: parent.width
+            panelOpen: root.opened
             foreground: root.foreground
             accent: root.accent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
+            fontFamily: root.fontFamily
             placeholderText: "Add a task…"
-            onAccepted: {
+            onAccepted: function (text) {
               root.addTask(text)
-              text = ""
+              addField.clear()
             }
-            Keys.onEscapePressed: {
-              text = ""
+            onCancelled: {
+              addField.stop()
               keyCatcher.forceActiveFocus()
             }
           }
