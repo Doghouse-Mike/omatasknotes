@@ -26,6 +26,7 @@ import stat
 import sys
 import tempfile
 from datetime import date, datetime, timedelta
+from functools import cmp_to_key
 
 try:
     import yaml
@@ -708,12 +709,38 @@ CONTAINS_TODAY_RE = re.compile(
     r'^([A-Za-z0-9_]+)\.contains\(\s*today\(\)\.format\(\s*"[^"]*"\s*\)\s*\)$')
 EQ_RE = re.compile(r'^([A-Za-z0-9_.]+)\s*(==|!=)\s*"([^"]*)"$')
 BARE_FIELD_RE = re.compile(r'^([A-Za-z0-9_]+)$')
+# TaskNotes 5's day comparisons: both sides formatted as YYYY-MM-DD and
+# compared as strings, which orders exactly as calendar days do.
+#   date(due).format("YYYY-MM-DD") <= (today() + "7 days").format("YYYY-MM-DD")
+DAY_CMP_RE = re.compile(
+    r'^date\((\w+)\)\.format\(\s*"YYYY-MM-DD"\s*\)\s*(==|!=|<=|>=|<|>)\s*'
+    r'(?:today\(\)|\(\s*today\(\)\s*([+-])\s*"(\d+)\s*(?:d|day|days)"\s*\))'
+    r'\.format\(\s*"YYYY-MM-DD"\s*\)$')
 # `<call> == true` / `!= true` / `== false` / `!= false`. TaskNotes 5's
 # generated views filter with `file.hasTag("archived") != true`. Only a
 # call (something ending in ")") may be compared this way: those all
 # evaluate to a real boolean here, whereas `due == false` on a bare
 # property is a value comparison in Bases, not a truthiness test.
 BOOL_CMP_RE = re.compile(r'^(.*\))\s*(==|!=)\s*(true|false)$')
+# TaskNotes' "this repeating task is done today" test, as its default views
+# write it (4.x and 5.x alike):
+#   complete_instances.map(date(value).format("YYYY-MM-DD"))
+#       .contains(today().format("YYYY-MM-DD"))
+DATES_CONTAIN_TODAY_RE = re.compile(
+    r'^([A-Za-z0-9_]+)\.map\(\s*date\(\s*value\s*\)\.format\(\s*"YYYY-MM-DD"\s*\)\s*\)'
+    r'\.contains\(\s*today\(\)\.format\(\s*"YYYY-MM-DD"\s*\)\s*\)$')
+
+
+def list_has_today(value):
+    """True if any entry of a list property is today's date. Missing means
+    no entries; Bases treats a single value as a one-entry list (checked
+    against Obsidian). An entry that isn't a date never matches."""
+    if value is None:
+        return False
+    if not isinstance(value, list):
+        value = [value]
+    today = date.today()
+    return any(parse_date(v) == today for v in value)
 
 
 def strip_outer_parens(expr):
@@ -735,16 +762,24 @@ def eval_leaf(expr, row):
         negate = True
         expr = expr[1:].strip()
 
-    for token in FORBIDDEN_TOKENS:
-        if token in expr:
-            raise Unsupported("unsupported construct in %r" % expr)
-
+    # Both of these run before the forbidden-token check: the comparison
+    # re-enters eval_leaf for its inner call (which is checked then), and
+    # the done-today list test is one exact, fully understood use of .map(.
     m = BOOL_CMP_RE.match(expr)
     if m:
         inner = eval_leaf(m.group(1), row)
         want = (m.group(3) == "true") == (m.group(2) == "==")
         result = inner == want
         return (not result) if negate else result
+
+    m = DATES_CONTAIN_TODAY_RE.match(expr)
+    if m:
+        result = list_has_today(field(row, m.group(1)))
+        return (not result) if negate else result
+
+    for token in FORBIDDEN_TOKENS:
+        if token in expr:
+            raise Unsupported("unsupported construct in %r" % expr)
 
     result = None
     m = HAS_TAG_RE.match(expr)
@@ -773,6 +808,24 @@ def eval_leaf(expr, row):
         if m:
             d = parse_date(field(row, m.group(1)))
             result = d is not None and d == date.today()
+
+    if result is None:
+        m = DAY_CMP_RE.match(expr)
+        if m:
+            fname, op, sign, n_days = m.groups()
+            d = parse_date(field(row, fname))
+            target = date.today()
+            if n_days:
+                target += timedelta(days=int(n_days)) * (1 if sign == "+" else -1)
+            if d is None:
+                # null.format() is null: equal to nothing, unequal to anything.
+                result = op == "!="
+            else:
+                result = {
+                    "==": d == target, "!=": d != target,
+                    "<": d < target, "<=": d <= target,
+                    ">": d > target, ">=": d >= target,
+                }[op]
 
     if result is None:
         m = DATE_CMP_RE.match(expr)
@@ -918,15 +971,135 @@ def resolve_sort_key(name):
 
 
 def sort_value(row, settings, key):
+    """A row's value for a sort/group key, in Bases' terms: None when the
+    note has nothing there (sorted last), a datetime for anything date-like
+    (compared as an instant), else the value itself."""
     kind, name = key
     if kind == "formula":
-        return KNOWN_FORMULAS[name](row, settings)
-    if name == "tasknotes_manual_order":
-        return 0
-    v = field(row, name)
-    if v is None:
-        return ""
-    return v
+        v = KNOWN_FORMULAS[name](row, settings)
+    elif name == "file.name":
+        # Obsidian sorts file.name without its extension.
+        v = os.path.basename(row["file"])[:-3]
+    else:
+        v = field(row, name)
+    if isinstance(v, list):
+        v = ", ".join(str(x) for x in v) if v else None
+    if isinstance(v, (date, datetime)) or (isinstance(v, str) and ISO_DATE_RE.match(v)):
+        v = sort_instant(v)
+    return None if v == "" else v
+
+
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$")
+
+
+def sort_instant(v):
+    """date/datetime/ISO string -> seconds since the epoch (local time for
+    anything without an offset, as Obsidian reads it), or None."""
+    try:
+        if isinstance(v, str):
+            s = v.replace(" ", "T", 1)
+            s = s[:-1] + "+00:00" if s.endswith("Z") else s
+            v = datetime.fromisoformat(s) if "T" in s else date.fromisoformat(s)
+        if isinstance(v, datetime):
+            return v.timestamp()
+        return datetime(v.year, v.month, v.day).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+NAT_CHUNK_RE = re.compile(r"(\d+)")
+
+
+def _natural(s):
+    return [(0, int(c), "") if c.isdigit() else (1, 0, c.casefold())
+            for c in NAT_CHUNK_RE.split(s) if c != ""]
+
+
+def compare_values(a, b):
+    """Bases' order for two sort values: empty last, numbers by value,
+    anything else as case-insensitive text with digit runs compared as
+    numbers (localeCompare numeric/base, as OmaForge verified)."""
+    if a is None or b is None:
+        return 0 if a is b else (1 if a is None else -1)
+    if isinstance(a, bool) or isinstance(b, bool):
+        a, b = str(a).lower(), str(b).lower()
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return (a > b) - (a < b)
+    ka, kb = _natural(str(a)), _natural(str(b))
+    return (ka > kb) - (ka < kb)
+
+
+def order_rows(rows, view, settings):
+    """Rows in the order Obsidian's list view shows them (rules ported from
+    OmaForge's computeBase, which is checked against Obsidian):
+    - a sort on a note property no listed task has is ignored (TaskNotes'
+      tasknotes_manual_order before anything is dragged);
+    - empty values go last whatever the direction; DESC reverses the rest;
+    - ties fall back to the file path, ascending; no sort at all lists by
+      file name;
+    - groupBy lists group by group, groups ordered by their value (the
+      no-value group last), each keeping the sorted order inside it."""
+    sorts = []
+    for entry in view.get("_sort") or []:
+        try:
+            k = resolve_sort_key(str(entry.get("property", "")))
+        except Unsupported:
+            continue
+        if k[0] == "field" and k[1] != "file.name" and not any(field(r, k[1]) is not None for r in rows):
+            continue
+        sorts.append((k, str(entry.get("direction", "ASC")).upper() == "DESC"))
+
+    cache = {}
+
+    def val(row, i, key):
+        ck = (row["file"], i)
+        if ck not in cache:
+            cache[ck] = sort_value(row, settings, key)
+        return cache[ck]
+
+    def by_path(a, b):
+        return compare_values(a["file"], b["file"]) or ((a["file"] > b["file"]) - (a["file"] < b["file"]))
+
+    def cmp(a, b):
+        if not sorts:
+            return compare_values(sort_value(a, settings, ("field", "file.name")),
+                                  sort_value(b, settings, ("field", "file.name"))) or by_path(a, b)
+        for i, (key, desc) in enumerate(sorts):
+            va, vb = val(a, i, key), val(b, i, key)
+            c = compare_values(va, vb)
+            if c:
+                return -c if desc and va is not None and vb is not None else c
+        return by_path(a, b)
+
+    rows = sorted(rows, key=cmp_to_key(cmp))
+
+    group = view.get("_group")
+    if not group:
+        return rows
+    try:
+        gkey = resolve_sort_key(str(group.get("property", "")))
+    except Unsupported:
+        return rows
+    gdesc = str(group.get("direction", "ASC")).upper() == "DESC"
+    groups, order = {}, []
+    for row in rows:
+        raw = field(row, gkey[1]) if gkey[0] == "field" else KNOWN_FORMULAS[gkey[1]](row, settings)
+        gv = sort_value(row, settings, gkey)
+        # A date and a date-with-time on the same day share one group.
+        gid = str(raw)[:10] if isinstance(raw, (date, datetime)) or (
+            isinstance(raw, str) and ISO_DATE_RE.match(raw)) else (
+            "" if gv is None else str(raw if not isinstance(raw, list) else gv))
+        if gid not in groups:
+            groups[gid] = (gv, [])
+            order.append(gid)
+        groups[gid][1].append(row)
+
+    def gcmp(x, y):
+        a, b = groups[x][0], groups[y][0]
+        c = compare_values(a, b)
+        return -c if gdesc and a is not None and b is not None else c
+
+    return [r for gid in sorted(order, key=cmp_to_key(gcmp)) for r in groups[gid][1]]
 
 
 # ------------------------------------------------------- view discovery ----
@@ -983,6 +1156,7 @@ def list_base_views(vault_path, views_dir_rel="TaskNotes/Views"):
                 "id": key, "name": vname, "source": rel,
                 "kind": "base", "supported": supported, "reason": reason,
                 "_filters": filters, "_sort": v.get("sort") or [],
+                "_group": v.get("groupBy") if isinstance(v.get("groupBy"), dict) else None,
             })
     return out
 
@@ -1122,37 +1296,9 @@ def cmd_scan(vault_path, view_id):
     statuses = status_lookup(settings)
     priorities = priority_lookup(settings)
 
-    def sort_key(row):
-        if view["kind"] == "base":
-            keys = []
-            for entry in view.get("_sort") or []:
-                try:
-                    k = resolve_sort_key(entry.get("property", ""))
-                except Unsupported:
-                    continue
-                v = sort_value(row, settings, k)
-                rev = entry.get("direction") == "DESC"
-                keys.append((v, rev))
-            return keys
-        return [(title_of(row, tasks_dir_rel), False)]
-
-    def cmp_rows(row):
-        # Python sort needs plain orderable keys; DESC handled by negating
-        # numeric values where possible, else by reversing string compare
-        # via a wrapper. Numbers dominate here (formula/due sorts), so this
-        # covers the real shipped views; ties fall back to title.
-        parts = []
-        for v, rev in sort_key(row):
-            if isinstance(v, (int, float)):
-                parts.append(-v if rev else v)
-            else:
-                parts.append(str(v))
-        parts.append(title_of(row, tasks_dir_rel))
-        return parts
-
-    try:
-        rows.sort(key=cmp_rows)
-    except TypeError:
+    if view["kind"] == "base":
+        rows = order_rows(rows, view, settings)
+    else:
         rows.sort(key=lambda r: title_of(r, tasks_dir_rel))
 
     truncated = len(rows) > MAX_ROWS
@@ -1165,7 +1311,10 @@ def cmd_scan(vault_path, view_id):
         prio_val = field(row, "priority")
         pr = priorities.get(prio_val, {})
         recurrence = field(row, "recurrence")
-        complete_instances = field(row, "complete_instances") or []
+        complete_instances = field(row, "complete_instances")
+        # TaskNotes treats a non-list value as no completed occurrences.
+        if not isinstance(complete_instances, list):
+            complete_instances = []
         done_today = truthy(recurrence) and today_str() in [str(x) for x in complete_instances]
         is_done = bool(st.get("isCompleted")) if not truthy(recurrence) else done_today
         out_rows.append({
@@ -1258,6 +1407,13 @@ def _mutate(vault_path, rel_path, expected_hash, make_done, restore_mode=None, r
         return
     fm = parse_frontmatter(fm_lines)
     recurring = truthy(fm.get("recurrence"))
+    # A single date (or anything else) where a list of occurrence dates
+    # belongs: rewriting it as a list would silently replace what's there.
+    if recurring and any(fm.get(k) is not None and not isinstance(fm.get(k), list)
+                         for k in ("complete_instances", "skipped_instances")):
+        print(json.dumps({"ok": False, "error": "bad-frontmatter",
+                           "message": "this note's completed/skipped dates aren't a list; fix them in Obsidian first"}))
+        return
     blocks = field_blocks(fm_lines)
     prev_status = fm.get("status")
 

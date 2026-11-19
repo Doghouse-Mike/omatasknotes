@@ -96,14 +96,23 @@ reference other tasks. This widget deliberately does **not** implement all
 of it. It faithfully evaluates:
 
 - tag checks, and equality/inequality on any field (status, priority, ...)
-- emptiness/truthiness checks (`recurrence.isEmpty()`, bare `recurrence`, ...)
-- the recurring-task "done for today" idiom
-  (`complete_instances.contains(today().format(...))`)
-- date comparisons against `today()`, with day offsets
+- emptiness/truthiness checks (`recurrence.isEmpty()`, bare `recurrence`, ...),
+  and comparing any of these checks with `true`/`false`
+  (`file.hasTag("archived") != true`, as TaskNotes 5's views write it)
+- the recurring-task "done for today" idiom, in both the forms TaskNotes
+  writes (`complete_instances.contains(today().format(...))` and
+  `complete_instances.map(date(value).format(...)).contains(...)`)
+- date comparisons against `today()`, with day offsets, including TaskNotes
+  5's day-string form (`date(due).format("YYYY-MM-DD") <= (today() + "7
+  days").format("YYYY-MM-DD")`)
 - TaskNotes' own shipped default formulas by name (`priorityWeight`,
-  `urgencyScore`, and friends), matched against their known-good expression
-  text -- if you've customised one, the view it's used in is treated as
-  unrecognised rather than silently donked
+  `urgencyScore`, and friends), using TaskNotes' default definitions -- a
+  formula you've customised under the same name isn't detected yet, so
+  it'll still be evaluated as the default
+- sorting and grouping as Obsidian shows them: empty values last, dates by
+  time, text case-insensitively with numbers in numeric order, and ties by
+  file path. This was checked view by view against Obsidian's own results
+  for TaskNotes 4 and 5's default views
 - any view type that isn't a plain task list (Kanban board, calendar,
   pomodoro stats, ...) isn't shown here at all -- a bar popup can't render
   those meaningfully as a flat list
