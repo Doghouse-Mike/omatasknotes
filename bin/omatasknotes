@@ -708,10 +708,28 @@ CONTAINS_TODAY_RE = re.compile(
     r'^([A-Za-z0-9_]+)\.contains\(\s*today\(\)\.format\(\s*"[^"]*"\s*\)\s*\)$')
 EQ_RE = re.compile(r'^([A-Za-z0-9_.]+)\s*(==|!=)\s*"([^"]*)"$')
 BARE_FIELD_RE = re.compile(r'^([A-Za-z0-9_]+)$')
+# `<call> == true` / `!= true` / `== false` / `!= false`. TaskNotes 5's
+# generated views filter with `file.hasTag("archived") != true`. Only a
+# call (something ending in ")") may be compared this way: those all
+# evaluate to a real boolean here, whereas `due == false` on a bare
+# property is a value comparison in Bases, not a truthiness test.
+BOOL_CMP_RE = re.compile(r'^(.*\))\s*(==|!=)\s*(true|false)$')
+
+
+def strip_outer_parens(expr):
+    """`(x)` -> `x`, but only when the first "(" closes at the very end."""
+    while expr.startswith("(") and expr.endswith(")"):
+        depth = 0
+        for i, ch in enumerate(expr):
+            depth += (ch == "(") - (ch == ")")
+            if depth == 0 and i < len(expr) - 1:
+                return expr
+        expr = expr[1:-1].strip()
+    return expr
 
 
 def eval_leaf(expr, row):
-    expr = expr.strip()
+    expr = strip_outer_parens(expr.strip())
     negate = False
     if expr.startswith("!"):
         negate = True
@@ -720,6 +738,13 @@ def eval_leaf(expr, row):
     for token in FORBIDDEN_TOKENS:
         if token in expr:
             raise Unsupported("unsupported construct in %r" % expr)
+
+    m = BOOL_CMP_RE.match(expr)
+    if m:
+        inner = eval_leaf(m.group(1), row)
+        want = (m.group(3) == "true") == (m.group(2) == "==")
+        result = inner == want
+        return (not result) if negate else result
 
     result = None
     m = HAS_TAG_RE.match(expr)
