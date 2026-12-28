@@ -51,7 +51,8 @@ rule, covering everything TaskNotes' repeat editor produces; a rule using
 anything else (an hourly repeat, say) is refused with a message, not
 guessed at. Ticks are written exactly as TaskNotes writes them: a one-off task
 gets its completed status, `completedDate` and `dateModified`; a repeating
-task completes its current occurrence and moves on to the next one. Undo
+task completes its current occurrence and moves on to the next one, or is
+completed itself if that was the last. Undo
 puts the note back exactly as it was.
 
 To remove it:
@@ -136,8 +137,10 @@ frontmatter in a folder; keeping that folder current is someone else's job
 Because sync can rewrite a file at any moment, every write is a compare-and
 -swap on a hash of the frontmatter block: if that block changed since the
 scan that drew a row, the write is a no-op rather than a guess. Writes are
-also atomic (written to a temp file in the same folder, then renamed into
-place) so a crash mid-write can never leave a half-written task behind.
+also atomic (written to a temp file in the same folder, then swapped into
+place) so a crash mid-write can never leave a half-written task behind. If
+Obsidian or a sync saved the note in that same instant, its version is put
+back and the tick is dropped. The note keeps its group, mode and access ACL.
 
 The vault is rescanned every 60s and whenever the popup opens.
 
