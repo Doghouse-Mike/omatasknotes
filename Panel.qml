@@ -59,6 +59,9 @@ Panel {
   property var tasks: []
   property bool everScanned: false
   property string scanError: ""
+  // Why the last tick or new task wasn't saved. Kept until the next edit, not
+  // cleared by a rescan: it may name a file holding someone's other edit.
+  property string editError: ""
   // Tasks ticked within the fade window: written to disk already, still drawn
   // so the tick is visible and still reversible.
   property var justDone: []
@@ -320,6 +323,9 @@ Panel {
           if (editProc.mode === "complete" && parsed.ok === true && editProc.subject) {
             root.markJustDone(editProc.subject, parsed.hash, parsed.restoreMode, parsed.restoreValue)
           }
+          // "stale" needs no words: the rescan shows the note as it is now.
+          root.editError = parsed.ok === false && parsed.error !== "stale"
+            ? "Problem saving: " + String(parsed.message || parsed.error || "unknown error") : ""
         } catch (e) {
           console.warn("omatasknotes: edit failed to parse", e)
         }
@@ -793,6 +799,17 @@ Panel {
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             wrapMode: Text.WordWrap
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            width: parent.width
+            visible: root.editError !== "" && root.viewReady
+            text: root.editError
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.Wrap
           }
 
           PanelSeparator {

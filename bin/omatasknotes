@@ -560,6 +560,8 @@ ACL_XATTR = "system.posix_acl_access"
 NO_ACL = (errno.ENODATA, errno.EOPNOTSUPP)
 AT_FDCWD = -100
 RENAME_EXCHANGE = 2
+NO_EXCHANGE = ("this vault's filesystem can't swap files atomically, "
+               "so the note was left unchanged")
 
 
 def _copy_access(path, fd):
@@ -589,17 +591,24 @@ def _copy_access(path, fd):
 
 
 def _exchange(a, b):
-    """Atomically swap two files. False if this filesystem can't."""
+    """Atomically swap two files. If this raises, nothing was swapped."""
     try:
         fn = ctypes.CDLL(None, use_errno=True).renameat2
     except AttributeError:
-        return False
+        raise OSError(NO_EXCHANGE)
     if fn(AT_FDCWD, os.fsencode(a), AT_FDCWD, os.fsencode(b), RENAME_EXCHANGE) == 0:
-        return True
+        return
     err = ctypes.get_errno()
     if err in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
-        return False
+        raise OSError(NO_EXCHANGE)
     raise OSError(err, os.strerror(err), b)
+
+
+def _holds(path, text):
+    try:
+        return read_text(path) == text
+    except OSError:
+        return False
 
 
 def atomic_write(path, content, expected):
@@ -607,10 +616,17 @@ def atomic_write(path, content, expected):
 
     The two files are swapped rather than renamed over, so what was really
     there at that instant can be looked at afterwards: if Obsidian or a sync
-    saved in between, theirs is swapped back and ours is dropped.
+    saved in between, theirs is swapped back and ours is dropped. Where files
+    can't be swapped the write is refused; a check followed by a plain rename
+    could overwrite an edit landing between the two.
+
+    After a swap, tmp_path is deleted only once it is known to hold the text
+    we read or the text we wrote. Anything else is someone's edit, so it is
+    left there and the error says where.
     """
     directory = os.path.dirname(path) or "."
     fd, tmp_path = tempfile.mkstemp(prefix=".omatasknotes-", suffix=".tmp", dir=directory)
+    disposable = True
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(content)
@@ -619,26 +635,34 @@ def atomic_write(path, content, expected):
             os.fsync(f.fileno())
         if read_text(path) != expected:
             raise Changed()
-        # From here tmp_path may hold someone else's edit: don't let the
-        # deadline interrupt between the swap and the check.
+        # Don't let the deadline interrupt between the swap and the check.
         signal.alarm(0)
-        if not _exchange(tmp_path, path):
-            os.replace(tmp_path, path)
+        disposable = False
+        try:
+            _exchange(tmp_path, path)
+        except OSError:
+            disposable = True
+            raise
+        if _holds(tmp_path, expected):
+            disposable = True
             return
         try:
-            same = read_text(tmp_path) == expected
-        except OSError:
-            same = False
-        if not same:
             _exchange(tmp_path, path)
-            raise Changed()
-        os.unlink(tmp_path)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+        except OSError as e:
+            raise OSError("another edit to this note couldn't be put back; it was kept as %s (%s)"
+                          % (tmp_path, e.strerror or e))
+        if not _holds(tmp_path, content):
+            # A second save replaced ours before it was swapped out.
+            raise OSError("this note was edited twice while saving; the later edit was kept as %s"
+                          % tmp_path)
+        disposable = True
+        raise Changed()
+    finally:
+        if disposable:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def safe_join(vault_path, rel_path):

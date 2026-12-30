@@ -140,7 +140,13 @@ scan that drew a row, the write is a no-op rather than a guess. Writes are
 also atomic (written to a temp file in the same folder, then swapped into
 place) so a crash mid-write can never leave a half-written task behind. If
 Obsidian or a sync saved the note in that same instant, its version is put
-back and the tick is dropped. The note keeps its group, mode and access ACL.
+back and the tick is dropped; if it can't be put back, it is kept in a
+`.omatasknotes-*.tmp` file beside the note and the popup says so. The note
+keeps its group, mode and access ACL.
+
+That swap needs a filesystem with atomic exchange (ext4, btrfs and xfs have
+it; some network and FUSE mounts don't). Without it, ticking a task is refused
+and the popup says why, rather than risk overwriting an edit.
 
 The vault is rescanned every 60s and whenever the popup opens.
 
